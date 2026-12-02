@@ -1,6 +1,6 @@
 from scapy import *
-from scapy.packet import *
 from scapy.fields import *
+from scapy.packet import *
 
 NBATD_MSG_TYPES = {
     0x01: "PK_AUTH_OK",

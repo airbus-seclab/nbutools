@@ -1,10 +1,15 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
 
-import sys
 import argparse
+import sys
+
 import graphviz
-from GetConfigInfos.common import NbuComponentType
+
+from GetConfigInfos.common import (
+    NbuComponentType,
+    format_nbu_version,
+    nbu_version_key,
+)
 
 OFF_NAME = 0
 OFF_TYPE = 1
@@ -20,14 +25,66 @@ type_colors = {  # [fill, border/font]
     NbuComponentType.UNKNOWN: ["white", "gray"],
 }
 
+# Keyed by major.minor (see nbu_version_key): oldest/EOL releases in red,
+# current releases in green. Maintenance releases share their minor's colour.
 version_colors = {
-    "750000": "firebrick4",
-    "760000": "brown3",
-    "800000": "chocolate3",
-    "810000": "gold",
-    "820000": "darkgreen",
+    "7.5": "firebrick4",
+    "7.6": "firebrick3",
+    "8.0": "red3",
+    "8.1": "orangered2",
+    "8.2": "darkorange2",
+    "8.3": "orange",
+    "9.0": "gold2",
+    "9.1": "gold",
+    "10.0": "yellow3",
+    "10.1": "yellowgreen",
+    "10.2": "chartreuse3",
+    "10.3": "olivedrab3",
+    "10.4": "limegreen",
+    "10.5": "forestgreen",
+    "11.0": "green3",
+    "11.1": "darkgreen",
     "unknown": "gray",
 }
+
+DEFAULT_VERSION_COLOR = "gray"
+
+
+def _version_tuple(key):
+    try:
+        return tuple(int(part) for part in key.split("."))
+    except ValueError:
+        return None
+
+
+def resolve_version_color(code, component_type=None):
+    """Colour for a component version, future-proof beyond the catalogue.
+
+    A version we cannot decode ('Unknown', '-') stays the default colour.
+    A decodable version absent from ``version_colors`` is placed against the
+    known range: newer than the newest catalogued release reuses the newest
+    colour (it is current, not unknown), older than the oldest reuses the
+    oldest colour; a gap inside the range falls back to the default.
+    """
+    key = nbu_version_key(code, component_type)
+    if key is None:
+        return DEFAULT_VERSION_COLOR
+    if key in version_colors:
+        return version_colors[key]
+
+    target = _version_tuple(key)
+    catalogue = sorted(
+        (t, color)
+        for name, color in version_colors.items()
+        if (t := _version_tuple(name)) is not None
+    )
+    if target is None or not catalogue:
+        return DEFAULT_VERSION_COLOR
+    if target > catalogue[-1][0]:
+        return catalogue[-1][1]
+    if target < catalogue[0][0]:
+        return catalogue[0][1]
+    return DEFAULT_VERSION_COLOR
 
 
 def parse_args():
@@ -36,16 +93,10 @@ def parse_args():
     return parser.parse_args()
 
 
-def get_nodes(s):
-    l = []
-    for i in s.body:
-        l.append(i.split(" ")[0][1:])
-    # print(l)
-    return l
-
-
-def generate_component(s, component):
-    if '"' + component[OFF_NAME] + '"' not in get_nodes(s):
+def generate_component(s, component, node_names):
+    if component[OFF_NAME] not in node_names:
+        node_names.add(component[OFF_NAME])
+        version_color = resolve_version_color(component[OFF_VERS], component[OFF_TYPE])
         s.attr(
             "node",
             shape="Mrecord",
@@ -68,15 +119,15 @@ def generate_component(s, component):
             arrowsize="1.3",
             maxlen=".1",
             color="invis",
-            headlabel=component[OFF_VERS],
+            headlabel=format_nbu_version(component[OFF_VERS], component[OFF_TYPE]),
             fontsize="7",
-            fontcolor=version_colors.get(component[OFF_VERS]),
+            fontcolor=version_color,
             labeldistance="2",
-            fillcolor=version_colors.get(component[OFF_VERS]),
+            fillcolor=version_color,
         )
 
 
-def generate_link(s, component):
+def generate_link(s, component, node_names):
     generate_component(
         s,
         [
@@ -86,6 +137,7 @@ def generate_link(s, component):
             "unknown",
             "unknown",
         ],
+        node_names,
     )
     s.attr(
         "edge",
@@ -127,18 +179,33 @@ def generate_dotgraph(servers):
     s = graphviz.Digraph("G")
     s.attr(rankdir="LR")
 
+    components = []
+    for line_number, raw_line in enumerate(servers, 1):
+        fields = raw_line.strip().split(";")
+        if fields == [""]:
+            continue
+        if len(fields) != 5:
+            raise ValueError(f"invalid CSV record on line {line_number}")
+        try:
+            component_type = NbuComponentType(fields[OFF_TYPE])
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid component type on line {line_number}: {fields[OFF_TYPE]}"
+            ) from exc
+        components.append([fields[0], component_type, fields[2], fields[3], fields[4]])
+
     # creation of boxes for each identified component
-    for line in servers:
-        line = line.split(";")
-        line = [line[0], NbuComponentType(line[1]), line[2], line[3], line[4]]
-        generate_component(s, line)
+    node_names = set()
+    for component in components:
+        generate_component(s, component, node_names)
 
     # creation of links
-    for line in servers:
-        line = line.split(";")
-        line = [line[0], NbuComponentType(line[1]), line[2], line[3], line[4]]
-        if line[OFF_MAST] != "Unknown" and line[OFF_TYPE] != NbuComponentType.OPSCENTER:
-            generate_link(s, line)
+    for component in components:
+        if (
+            component[OFF_MAST] not in {"", "-", "Unknown"}
+            and component[OFF_TYPE] != NbuComponentType.OPSCENTER
+        ):
+            generate_link(s, component, node_names)
 
     # generate_legend(s)
 
@@ -147,8 +214,8 @@ def generate_dotgraph(servers):
 
 def main():
     args = parse_args()
-    with open(args.servers, "r") as f:
-        servers = list(map(lambda p: p.lower(), f.readlines()))
+    with open(args.servers) as f:
+        servers = f.readlines()
         print(generate_dotgraph(servers))
 
     return 0

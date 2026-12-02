@@ -1,7 +1,6 @@
 from scapy import *
-from scapy.packet import *
 from scapy.fields import *
-
+from scapy.packet import *
 
 PBX_MSG_TYPES = {
     0x0101: "INIT",

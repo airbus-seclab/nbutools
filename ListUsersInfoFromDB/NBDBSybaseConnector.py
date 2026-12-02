@@ -1,80 +1,78 @@
 #!/usr/bin/python3
 import logging
+import os
 
-import jpype
-import jaydebeapi
+import pymssql
+
+log = logging.getLogger("sybase")
 
 
-class NBDBSybaseConnector(object):
-    """SybaseConnector"""
+class NBDBSybaseConnector:
+    """Connect to the NetBackup SQL Anywhere database through FreeTDS."""
 
-    def __init__(self, password, host, port, jconn4_file_path):
+    def __init__(self, password, host, port, jconn4_file_path=None, proxy=None):
         self.con = None
-        try:
-            logging.debug(
-                "Attempting to start JVM with classes from %s", jconn4_file_path
+        if proxy:
+            log.error(
+                "--proxy is not supported by the FreeTDS backend; "
+                "use a TCP forward or a transparent proxy wrapper"
             )
-            jvm_path = jpype.getDefaultJVMPath()
-            jpype.addClassPath(jconn4_file_path)
-            jpype.startJVM(jvm_path)
-            SybDriver = jpype.JClass("com.sybase.jdbc4.jdbc.SybDriver")
-            drivers = SybDriver()
-            logging.debug("Successfully loaded Sybase driver")
-        except Exception as e:
-            logging.error("Failed to load Sybase driver: %s", e)
             return
 
+        # SQL Anywhere requires TDS 5.0 and the database name in the login
+        # packet. pymssql does not expose ASA_DATABASE as a connect argument.
+        previous = {name: os.environ.get(name) for name in ("TDSVER", "ASA_DATABASE")}
+        os.environ["TDSVER"] = "5.0"
+        os.environ["ASA_DATABASE"] = "NBDB"
         try:
-            url = f"jdbc:sybase:Tds:{host}:{port}?ServiceName=NBDB"
-            logging.debug("Attempting to connect to database on %s", url)
-            self.con = jaydebeapi.connect(
-                jclassname="com.sybase.jdbc4.jdbc.SybDriver",
-                url=url,
-                driver_args={"user": "dba", "password": password},
+            self.con = pymssql.connect(
+                server=host,
+                port=port,
+                user="dba",
+                password=password,
+                login_timeout=10,
+                timeout=30,
+                # pymssql's default SQL Server session prologue contains
+                # statements SQL Anywhere does not accept.
+                conn_properties="",
             )
-
-            logging.debug(
-                "Connection to %s with DBA password %s successful", host, password
-            )
-        except Exception as e:
-            logging.error(
-                "Failed to authenticate on host %s with DBA password %s: %s",
+            log.debug(
+                "Connection to NBDB on %s:%s through FreeTDS succeeded",
                 host,
-                password,
-                e,
+                port,
             )
+        except pymssql.Error as exc:
+            log.error("Failed to authenticate on host %s: %s", host, exc)
+        finally:
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
     def exec_sql(self, query):
-        if self.con:
-            curs = self.con.cursor()
+        if self.con is None:
+            return None
+        curs = self.con.cursor()
+        try:
             curs.execute(query)
-            try:
-                return curs.fetchall()
-            except jaydebeapi.Error:
-                return None
+            return curs.fetchall()
+        except pymssql.Error as exc:
+            log.error("Database query failed: %s", exc)
+            return None
+        finally:
+            curs.close()
 
     def get_username_and_hashedpwd_from_ndbd(self):
-        if self.con == None:
-            logging.error("Connection failed")
+        if self.con is None:
+            log.error("Connection failed")
             return None
 
-        query = """SELECT users.user_name, pwd.password 
-                   FROM SYS.SYSUSERPASSWORD as pwd 
-                   INNER JOIN SYS.SYSUSER as users 
+        query = """SELECT users.user_name, pwd.password
+                   FROM SYS.SYSUSERPASSWORD as pwd
+                   INNER JOIN SYS.SYSUSER as users
                    ON users.user_id=pwd.user_id"""
-
-        logging.debug(
+        log.debug(
             "Executing SQL query '%s'", query.replace("\n", " ").replace("  ", "")
         )
-        curs = self.exec_sql(query)
-        return curs
-
-
-def test():
-    nbdbcntr = NBDBSybaseConnector("aaaaaa", "127.0.0.1")
-    if nbdbcntr.con:
-        curs = nbdbcntr.get_username_and_hashedpwd_from_ndbd()
-
-
-if __name__ == "__main__":
-    test()
+        return self.exec_sql(query)

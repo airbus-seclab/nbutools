@@ -1,11 +1,12 @@
 #!/usr/bin/python3
-import codecs
-import base64
 import argparse
+import base64
+import codecs
+
 from Crypto.Cipher import DES3
 
 
-class AZDBpwdRetriever(object):
+class AZDBpwdRetriever:
     """AZDBpwdRetriever"""
 
     def __init__(self):
@@ -57,7 +58,11 @@ def parse_args():
         "--pwd",
         "-p",
         metavar="PASSWORD",
-        help="The AZ_DB_PASSWORD to de-obfuscate (base64 string. default location: /usr/openv/db/data/vxdbms.conf under AZ_DB_PASSWORD parameter)",
+        help=(
+            "The AZ_DB_PASSWORD to de-obfuscate (base64 string; default "
+            "location: /usr/openv/db/data/vxdbms.conf under the "
+            "AZ_DB_PASSWORD parameter)"
+        ),
         required=True,
     )
     return parser.parse_args()
@@ -67,7 +72,7 @@ def main():
     args = parse_args()
     if args.pwd:
         pwd_retriever = AZDBpwdRetriever()
-        dbapwd = pwd_retriever.decrypt_azdb_dba_password(args.pwd)
+        pwd_retriever.decrypt_azdb_dba_password(args.pwd)
 
 
 if __name__ == "__main__":

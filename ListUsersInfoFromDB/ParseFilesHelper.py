@@ -2,8 +2,10 @@
 import codecs
 import logging
 
+log = logging.getLogger("files")
 
-class ParseFilesHelper(object):
+
+class ParseFilesHelper:
     """ParseFilesHelper"""
 
     def __init__(self, yekcnedwssap_filepath, vxdbms_filepath):
@@ -16,18 +18,18 @@ class ParseFilesHelper(object):
     def find_current_encryptionkey(self):
         try:
             with open(self.yekcnedwssap, "rb") as f:
-                with open(self.vxdbmsconf, "r") as conf:
+                with open(self.vxdbmsconf) as conf:
                     yekcnedwssapbytes = f.read()
                     if len(yekcnedwssapbytes) % self.RECORD_LEN != 0:
-                        logging.error(
-                            "Wrong file format for encryption key (%s): unexpected length",
+                        log.error(
+                            "Wrong encryption key file format (%s): unexpected length",
                             self.yekcnedwssap,
                         )
                         return None
 
                     confstr = conf.read()
                     records = {}
-                    for i in range(0, int(len(yekcnedwssapbytes) / self.RECORD_LEN)):
+                    for i in range(int(len(yekcnedwssapbytes) / self.RECORD_LEN)):
                         raw = yekcnedwssapbytes[
                             i * self.RECORD_LEN : i * self.RECORD_LEN
                             + self.RECORD_LEN
@@ -43,30 +45,46 @@ class ParseFilesHelper(object):
 
                 for i in records:
                     if i in confstr:
-                        logging.debug("TAG found. corresponding key: %s", records[i])
+                        log.debug("TAG found. corresponding key: %s", records[i])
                         return records[i]
 
-                logging.error(
-                    "No TAG found in both configuration file %s and encryption key file %s",
+                log.error(
+                    "No TAG found in configuration file %s and encryption key file %s",
                     self.vxdbmsconf,
                     self.yekcnedwssap,
                 )
                 return None
         except (FileNotFoundError, UnicodeDecodeError) as e:
-            logging.error("File not found or with wrong format, parsing aborted: %s", e)
+            log.error("File not found or with wrong format, parsing aborted: %s", e)
             return None
 
     def find_current_VXDBMS_NB_PASSWORD(self):
         try:
-            with open(self.vxdbmsconf, "r") as f:
+            with open(self.vxdbmsconf) as f:
                 vxdbmsconf = f.readlines()
-                for l in vxdbmsconf:
-                    if "VXDBMS_NB_PASSWORD" in l:
-                        pwd = l.split(":")[1][:-4]
-                        return pwd
+                for line in vxdbmsconf:
+                    stripped = line.strip()
+                    if stripped.startswith("#"):
+                        continue
+
+                    # Older releases use ``KEY: value``. Recent NetBackup
+                    # releases use
+                    # ``KEY=AES-256-CTR:<ciphertext>/TAG:<key-tag>``.
+                    separator = "=" if "=" in stripped else ":"
+                    key, found, value = stripped.partition(separator)
+                    if key.strip() != "VXDBMS_NB_PASSWORD" or not found:
+                        continue
+
+                    value = value.removesuffix(";").strip()
+                    if value.startswith("AES-256-CTR:"):
+                        fields = value.split(":")
+                        if len(fields) >= 2:
+                            return fields[1].removesuffix("/TAG").strip()
+                        return None
+                    return value
                 return None
-        except (FileNotFoundError, UnicodeDecodeError):
-            print("[DEBUG] File not found or with wrong format. Parsing aborted.")
+        except (FileNotFoundError, UnicodeDecodeError) as e:
+            log.error("Unable to parse configuration file %s: %s", self.vxdbmsconf, e)
             return None
 
 

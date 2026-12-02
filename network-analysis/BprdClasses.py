@@ -1,6 +1,6 @@
 from scapy import *
-from scapy.packet import *
 from scapy.fields import *
+from scapy.packet import *
 
 BprdSEP = " "
 BPRD_CMD_IDS = {

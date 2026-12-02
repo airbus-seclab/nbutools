@@ -5,8 +5,10 @@ import logging
 from Crypto.Cipher import AES
 from Crypto.Util import Counter
 
+log = logging.getLogger("dbapwd")
 
-class NBDBDBAPwdRetriever(object):
+
+class NBDBDBAPwdRetriever:
     """NBDBDBAPwdRetriever"""
 
     def __init__(self, yekkey):  # yekkey format: hexa string
@@ -14,7 +16,7 @@ class NBDBDBAPwdRetriever(object):
         self.key = codecs.decode(yekkey, "hex")
 
     def decrypt_nbdb_dba_password(self, vxdbmsnb_password):
-        logging.debug("Attempting to decrypt DBA password %s", vxdbmsnb_password)
+        log.debug("Attempting to decrypt the encrypted DBA password")
 
         iv = codecs.decode(vxdbmsnb_password[: self.AES_256_IV_SZ], "hex")
         encpwd = codecs.decode(vxdbmsnb_password[self.AES_256_IV_SZ :], "hex")
@@ -23,7 +25,7 @@ class NBDBDBAPwdRetriever(object):
         aes = AES.new(self.key, AES.MODE_CTR, counter=ctr)
         pwd = aes.decrypt(encpwd)
 
-        logging.debug("Decrypted DBA password: %s", pwd)
+        log.debug("Successfully decrypted the DBA password")
         return pwd
 
 

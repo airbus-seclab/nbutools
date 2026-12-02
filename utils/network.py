@@ -1,5 +1,14 @@
 import asyncio
+import contextlib
+import json
 import logging
+
+# The target these messages concern travels in the log context, so the socket
+# layer names its target without having it passed down
+log = logging.getLogger(__name__)
+
+VNETD_PROXY_MAGIC = 0xBADFEED0
+VNETD_PROXY_MAX_JSON = 10 * 1024
 
 
 class NBUSocket:
@@ -28,7 +37,7 @@ class NBUSocket:
 
     async def sendall(self, data):
         if not self.quiet:
-            logging.debug("Sending %s to %s:%d", data, self.host, self.port)
+            log.debug("Sending %s on port %d", data, self.port)
 
         async with asyncio.timeout(self.timeout):
             self.writer.write(data)
@@ -42,13 +51,15 @@ class NBUSocket:
             data = await self.reader.read(length)
 
         if not self.quiet:
-            logging.debug("Read %s from %s:%d", data, self.host, self.port)
+            log.debug("Read %s on port %d", data, self.port)
         return data
 
     async def recv_pkt(self):
-        size = await self.recv(4)
+        async with asyncio.timeout(self.timeout):
+            size = await self.reader.readexactly(4)
         size = int.from_bytes(size, "big")
-        return await self.recv(size)
+        async with asyncio.timeout(self.timeout):
+            return await self.reader.readexactly(size)
 
     async def connect(self):
         try:
@@ -56,20 +67,23 @@ class NBUSocket:
                 self._reader, self._writer = await asyncio.open_connection(
                     self.host, self.port
                 )
-        except TimeoutError:
-            e = TimeoutError(f"[Errno 60] Operation timed out")
-            logging.info("Failed to connect to %s:%d: %s", self.host, self.port, e)
-            raise e
+        except TimeoutError as exc:
+            error = TimeoutError("[Errno 60] Operation timed out")
+            log.info("Failed to connect on port %d: %s", self.port, error)
+            raise error from exc
         except Exception as e:
-            logging.info("Failed to connect to %s:%d: %s", self.host, self.port, e)
+            log.info("Failed to connect on port %d: %s", self.port, e)
             raise e
 
     async def handshake(self):
         pass
 
     async def close(self):
-        self.writer.close()
-        await self.writer.wait_closed()
+        if self._writer is None:
+            return
+        self._writer.close()
+        with contextlib.suppress(ConnectionError, OSError):
+            await self._writer.wait_closed()
         self._reader = self._writer = None
 
 
@@ -82,17 +96,17 @@ class PBXSocket(NBUSocket):
         super().__init__(host, port, **kwargs)
 
     async def handshake(self, extension):
-        msg = "ack=1\nextension={ext}\n\n".format(ext=extension)
-        logging.debug(
-            "[PBXSocket] Performing handshake with %s:%d for extension %s",
-            self.host,
+        msg = f"ack=1\nextension={extension}\n\n"
+        log.debug(
+            "Performing handshake on port %d for extension %s",
             self.port,
             extension,
         )
         await self.sendall(msg.encode())
         if not await self.recv():
             raise RuntimeError(
-                f"{extension} not available through pbx_exchange for {self.host}:{self.port}"
+                f"{extension} not available through pbx_exchange for "
+                f"{self.host}:{self.port}"
             )
 
 
@@ -105,6 +119,7 @@ class VNETDSocket(NBUSocket):
         port = 1556 if use_pbx else 13724
         super().__init__(host, port, **kwargs)
         self.use_pbx = use_pbx
+        self.sock = None
 
     @property
     def writer(self):
@@ -118,18 +133,16 @@ class VNETDSocket(NBUSocket):
         # No need to catch errors for logging purposes as it is already handled
         # by the underlying sockets
         if self.use_pbx:
-            logging.debug(
-                "[VNETDSocket] Attempting to connect to vnetd through pbx_exchange on %s:%d",
-                self.host,
+            log.debug(
+                "Attempting to connect to vnetd through pbx_exchange on port %d",
                 self.port,
             )
             self.sock = PBXSocket(self.host, timeout=self.timeout, quiet=True)
             await self.sock.connect()
             await self.sock.handshake("vnetd")
         else:
-            logging.debug(
-                "[VNETDSocket] Attempting to connect directly to vnetd on %s:%d",
-                self.host,
+            log.debug(
+                "Attempting to connect directly to vnetd on port %d",
                 self.port,
             )
             self.sock = NBUSocket(
@@ -138,6 +151,13 @@ class VNETDSocket(NBUSocket):
             await self.sock.connect()
             await self.sock.handshake()
 
+    async def close(self):
+        if self.sock is None:
+            return
+        sock = self.sock
+        self.sock = None
+        await sock.close()
+
     async def handshake(self):
         # Perform vnetd version handshake
         await self.sendall(b"4\x00")
@@ -145,10 +165,26 @@ class VNETDSocket(NBUSocket):
         await self.sendall(ver)
 
     async def read_value(self) -> bytes:
-        data = await self.sock.recv(1)
-        while data and data[-1] != 0:
-            data += await self.sock.recv(1)
-        logging.debug("Read %s from %s:%d", data, self.host, self.port)
+        """
+        Read one NUL-terminated value
+
+        An empty read means the peer closed the connection, so the value is
+        truncated. That has to be raised rather than returned as empty bytes:
+        at EOF a read comes back instantly without yielding to the event loop,
+        so every loop waiting on a value here — this one, and the domain and
+        network lists of get_security_info, which only stop on a NUL — would
+        spin forever, past any timeout and beyond cancellation.
+        """
+        data = b""
+        while not data.endswith(b"\x00"):
+            chunk = await self.sock.recv(1)
+            if not chunk:
+                raise ConnectionError(
+                    f"{self.host}:{self.port} closed the connection "
+                    + ("mid-value" if data else "without answering")
+                )
+            data += chunk
+        log.debug("Read %s on port %d", data, self.port)
         return data
 
     async def read_string(self) -> str:
@@ -162,20 +198,18 @@ class VNETDSocket(NBUSocket):
             return None
 
     async def get_version(self) -> str:
-        logging.debug(
-            "[VNETDSocket] Sending VN_VERSION_GET to vnetd on %s:%d",
-            self.host,
+        log.debug(
+            "Sending VN_VERSION_GET to vnetd on port %d",
             self.port,
         )
         await self.sendall(b"8\x00")
         version = await self.read_string()
-        ret_code = await self.read_value()
+        await self.read_value()
         return version
 
     async def get_security_info(self) -> dict:
-        logging.debug(
-            "[VNETDSocket] Sending VN_REQUEST_GET_SECURITY_INFO to vnetd on %s:%d",
-            self.host,
+        log.debug(
+            "Sending VN_REQUEST_GET_SECURITY_INFO to vnetd on port %d",
             self.port,
         )
         await self.sendall(b"9\x00")
@@ -183,9 +217,8 @@ class VNETDSocket(NBUSocket):
 
         out = {}
         if ret_code != b"0\x00":
-            logging.debug(
-                "[VNETDSocket] Got unexpected response from vnetd %s:%d: %s",
-                self.host,
+            log.debug(
+                "Got unexpected response from vnetd on port %d: %s",
                 self.port,
                 ret_code,
             )
@@ -249,12 +282,66 @@ class VNETDSocket(NBUSocket):
         return out
 
     async def get_primary_server(self) -> str:
-        logging.debug(
-            "[VNETDSocket] Sending VN_REQUEST_MASTER_NAME to vnetd on %s:%d",
-            self.host,
+        log.debug(
+            "Sending VN_REQUEST_MASTER_NAME to vnetd on port %d",
             self.port,
         )
         await self.sendall(b"14\x00")
         server = await self.read_string()
-        ret_code = await self.read_value()
+        await self.read_value()
         return server
+
+
+async def open_vnetd_socket(host, timeout=5):
+    """Connect and handshake through PBX, falling back to the direct port."""
+    last_error = None
+    for use_pbx in (True, False):
+        sock = VNETDSocket(host, use_pbx=use_pbx, timeout=timeout)
+        try:
+            await sock.connect()
+            await sock.handshake()
+            return sock
+        except (ConnectionError, OSError, RuntimeError, TimeoutError) as exc:
+            last_error = exc
+            await sock.close()
+    raise last_error
+
+
+async def get_vnetd_secure_metadata(host, timeout=5):
+    """Read the proxy metadata sent before vnetd peer authentication."""
+    sock = PBXSocket(host, timeout=timeout, quiet=True)
+    try:
+        await sock.connect()
+        try:
+            await sock.handshake("vnetd-auth-only")
+        except RuntimeError as exc:
+            raise ConnectionError("vnetd-auth-only is not available") from exc
+        await sock.sendall(b"4\x00")
+
+        try:
+            async with asyncio.timeout(timeout):
+                header = await sock.reader.readexactly(8)
+        except asyncio.IncompleteReadError as exc:
+            raise ConnectionError(
+                "vnetd-auth-only closed without secure metadata"
+            ) from exc
+        magic = int.from_bytes(header[:4], "big")
+        size = int.from_bytes(header[4:], "big")
+        if magic != VNETD_PROXY_MAGIC:
+            raise RuntimeError(f"unexpected vnetd proxy magic 0x{magic:08x}")
+        if size > VNETD_PROXY_MAX_JSON:
+            raise RuntimeError(f"vnetd proxy JSON is too large: {size} bytes")
+
+        try:
+            async with asyncio.timeout(timeout):
+                payload = await sock.reader.readexactly(size)
+        except asyncio.IncompleteReadError as exc:
+            raise ConnectionError(
+                "vnetd-auth-only closed during secure metadata"
+            ) from exc
+        try:
+            return json.loads(payload)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("invalid vnetd proxy JSON") from exc
+    finally:
+        await sock.close()

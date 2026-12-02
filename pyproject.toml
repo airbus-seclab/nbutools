@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.black]
+line-length = 88
+target-version = ["py311"]
+extend-exclude = '''
+/(
+  \.git
+  | build
+  | dist
+  | network-analysis
+)/
+'''
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+exclude = ["build", "dist", "network-analysis"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "C4", "SIM", "PIE"]

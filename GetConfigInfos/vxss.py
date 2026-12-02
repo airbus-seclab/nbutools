@@ -1,6 +1,6 @@
-import logging
+from utils.network import open_vnetd_socket
 
-from utils.network import VNETDSocket
+from . import output
 from .generic import ScanBaseClass
 
 
@@ -14,6 +14,9 @@ class TestVxssConfig(ScanBaseClass):
         Full name of this scan
         """
         return "VXSS"
+
+    def gloss(self):
+        return "security configuration"
 
     USE_VXSS_MAP = {
         0: "AUTOMATIC",
@@ -50,73 +53,102 @@ class TestVxssConfig(ScanBaseClass):
         # Reset gathered info
         self.vxss_info = None
 
-        # Open a socket to vnetd using pbx_exchange or, if that fails, through
-        # the assigned vnetd port
+        sock = await open_vnetd_socket(self.host, timeout=self.timeout)
         try:
-            sock = VNETDSocket(self.host, use_pbx=True, timeout=self.timeout)
-            await sock.connect()
-        except:
-            sock = VNETDSocket(self.host, use_pbx=False, timeout=self.timeout)
-            await sock.connect()
+            self.vxss_info = await sock.get_security_info()
 
-        # Perform the initial handshake with vnetd, which is necessary before
-        # issuing any command
-        await sock.handshake()
+            if self.vxss_info:
+                self._prettify(self.vxss_info, "USE_VXSS", self.USE_VXSS_MAP)
+                self._prettify(
+                    self.vxss_info, "USE_AUTHENTICATION", self.AUTHENTICATION_MAP
+                )
 
-        # Send the command to get the information we can
-        self.vxss_info = await sock.get_security_info()
+                for domain in self.vxss_info["AUTHENTICATION_DOMAIN"]:
+                    self._prettify(
+                        domain, "mechanism", self.AUTHORIZATION_MECHANISM_MAP
+                    )
 
-        if self.vxss_info:
-            # "Translate" some fields into readable information
-            self._prettify(self.vxss_info, "USE_VXSS", self.USE_VXSS_MAP)
-            self._prettify(
-                self.vxss_info, "USE_AUTHENTICATION", self.AUTHENTICATION_MAP
-            )
+                for network in self.vxss_info["VXSS_NETWORK"]:
+                    self._prettify(network, "use_vxss", self.USE_VXSS_MAP)
+            else:
+                # Expected on hosts not answering this request: the section
+                # then reads "No information"
+                self.log.info("Failed to get security info from vnetd")
+        finally:
+            await sock.close()
 
-            for domain in self.vxss_info["AUTHENTICATION_DOMAIN"]:
-                self._prettify(domain, "mechanism", self.AUTHORIZATION_MECHANISM_MAP)
+    # Settings worth pointing out when they weaken the target's security
+    WEAK_SETTINGS = {"USE_VXSS": "PROHIBITED", "USE_AUTHENTICATION": "OFF"}
 
-            for network in self.vxss_info["VXSS_NETWORK"]:
-                self._prettify(network, "use_vxss", self.USE_VXSS_MAP)
+    def _setting(self, key) -> str:
+        raw = str(self.vxss_info[key])
+        styles = ("red",) if self.WEAK_SETTINGS.get(key) == raw else ("green",)
+        return output.style(raw, *styles)
+
+    def _domains(self) -> tuple[str, str]:
+        """
+        Summary of the authentication domains and the table detailing them
+
+        The broker is stated once when every domain shares it, since repeating
+        it on each line is what made these lines unreadably long.
+        """
+        domains = self.vxss_info["AUTHENTICATION_DOMAIN"]
+        brokers = {(domain["broker"], domain["port"]) for domain in domains}
+
+        if len(brokers) == 1:
+            broker, port = brokers.pop()
+            summary = f"broker {output.style(f'{broker}:{port}', 'bold')}"
+            rows = [(domain["domain"], domain["mechanism"]) for domain in domains]
         else:
-            logging.warning("[TestVxssConfig] Failed to get security info from vnetd")
-
-        # Cleanup
-        await sock.close()
+            summary = f"{len(brokers)} brokers"
+            rows = [
+                (
+                    domain["domain"],
+                    domain["mechanism"],
+                    f"{domain['broker']}:{domain['port']}",
+                )
+                for domain in domains
+            ]
+        return summary, output.table(rows)
 
     def _text(self) -> str:
         """
         Get a textual representation of the results
         """
         if not self.vxss_info:
-            return "No information"
+            return output.NO_INFO
 
-        # Attempt to reproduce the format of bp.conf
-        out_lines = []
-        out_lines.append("USE_VXSS = {}".format(self.vxss_info["USE_VXSS"]))
+        rows = [
+            ("USE_VXSS", self._setting("USE_VXSS")),
+            ("USE_AUTHENTICATION", self._setting("USE_AUTHENTICATION")),
+        ]
         for network in self.vxss_info["VXSS_NETWORK"]:
-            out_lines.append(
-                "VXSS_NETWORK = {} {}".format(
-                    network["network"],
-                    network["use_vxss"],
-                )
-            )
+            rows.append(("VXSS_NETWORK", f"{network['network']} {network['use_vxss']}"))
 
-        out_lines.append(
-            "USE_AUTHENTICATION = {}".format(self.vxss_info["USE_AUTHENTICATION"])
-        )
-        for domain in self.vxss_info["AUTHENTICATION_DOMAIN"]:
-            out_lines.append(
-                'AUTHENTICATION_DOMAIN = {} "{}" {} {} {}'.format(
-                    domain["domain"],
-                    domain["comment"],
-                    domain["mechanism"],
-                    domain["broker"],
-                    domain["port"],
+        domains = self.vxss_info["AUTHENTICATION_DOMAIN"]
+        if self.verbose:
+            # Reproduce the format of bp.conf
+            for domain in domains:
+                rows.append(
+                    (
+                        "AUTHENTICATION_DOMAIN",
+                        '{} "{}" {} {} {}'.format(
+                            domain["domain"],
+                            domain["comment"],
+                            domain["mechanism"],
+                            domain["broker"],
+                            domain["port"],
+                        ),
+                    )
                 )
-            )
+            return output.fields(rows)
 
-        return "\n".join(out_lines)
+        if not domains:
+            return output.fields(rows)
+
+        summary, detail = self._domains()
+        rows.append((f"domains ({len(domains)})", summary))
+        return output.fields(rows) + "\n" + detail
 
     def _json(self) -> dict:
         """

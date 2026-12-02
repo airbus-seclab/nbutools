@@ -1,6 +1,5 @@
 pycryptodome
-jpype1
-JayDeBeApi
+pymssql>=2.4.6
 scapy
 lxml
 requests

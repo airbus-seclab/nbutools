@@ -1,6 +1,6 @@
 from scapy import *
-from scapy.packet import *
 from scapy.fields import *
+from scapy.packet import *
 
 BPCD_CMD_IDS = {
     b"\x00\x01": "BPCD_FORK_CMD_RQST",
